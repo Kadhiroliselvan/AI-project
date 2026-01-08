@@ -1,116 +1,110 @@
-# backend/answer_generator.py
-
 import os
 import numpy as np
 from sentence_transformers import SentenceTransformer, util
 from pymongo import MongoClient
-from transformers import AutoTokenizer, AutoModelForCausalLM
-import torch
+from groq import Groq
 
-# ---------- LOAD EMBEDDING MODEL ----------
+# =========================
+# CONFIG
+# =========================
 EMBED_MODEL_PATH = "models/embedder"
+MONGO_URI = "mongodb://localhost:27017/"
+DB_NAME = "question_embeddings"
+COLLECTION_NAME = "embedding_data"
+GROQ_MODEL = "llama-3.1-8b-instant"
+
+# =========================
+# LOAD EMBEDDINGS MODEL
+# =========================
 embedder = SentenceTransformer(EMBED_MODEL_PATH)
 
-# ---------- LOAD LLM MODEL ----------
-LLM_PATH = "models/llm"
+# =========================
+# CONNECT MONGODB
+# =========================
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+collection = db[COLLECTION_NAME]
 
-tokenizer = AutoTokenizer.from_pretrained(LLM_PATH, use_fast=False)
-model = AutoModelForCausalLM.from_pretrained(
-    LLM_PATH,
-    dtype=torch.float16,
-    device_map="auto"
-)
+# =========================
+# GROQ CLIENT
+# =========================
+groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
-# ---------- MONGODB CONNECTION ----------
-client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017/"))
-db = client["question_embeddings"]
-collection = db["embedding_data"]
-
-
-# ---------------------------------------------------------
-# STEP 1: RETRIEVE TOP CHUNKS
-# ---------------------------------------------------------
+# =========================
+# RETRIEVE TOP CHUNKS
+# =========================
 def retrieve_chunks(query, top_k=3):
-    query_emb = embedder.encode(query).astype(np.float32)
+    query_emb = embedder.encode(query, convert_to_numpy=True)
 
-    docs = list(collection.find({}, {"embedding": 1, "text": 1, "file_name": 1}))
+    docs = list(collection.find({}, {"embedding": 1, "text": 1}))
+    if not docs:
+        return []
 
-    similarities = []
+    scored = []
     for d in docs:
         emb = np.array(d["embedding"], dtype=np.float32)
         score = util.cos_sim(query_emb, emb).item()
+        scored.append((score, d["text"]))
 
-        similarities.append({
-            "score": score,
-            "text": d["text"],
-            "file": d["file_name"]
-        })
+    scored.sort(reverse=True, key=lambda x: x[0])
+    return scored[:top_k]
 
-    similarities = sorted(similarities, key=lambda x: x["score"], reverse=True)
-    return similarities[:top_k]
-
-
-# ---------------------------------------------------------
-# STEP 2: STRICT RAG ANSWER GENERATION
-# ---------------------------------------------------------
+# =========================
+# GENERATE ANSWER (RAG)
+# =========================
 def generate_answer(question):
-    top_chunks = retrieve_chunks(question)
+    chunks = retrieve_chunks(question)
 
-    # ❌ If no embeddings exist
-    if not top_chunks:
+    if not chunks or chunks[0][0] < 0.30:
         return "I cannot answer from the given context."
 
-    # ❌ Confidence too low → STOP hallucination
-    if top_chunks[0]["score"] < 0.30:
-        return "I cannot answer from the given context."
+    context = "\n".join([c[1] for c in chunks])
 
-    # Combine context
-    context = "\n".join([c["text"] for c in top_chunks])
-
-    # Strict prompt
     prompt = f"""
-You are a STRICT RAG (Retrieval-Augmented Generation) system.
+You are a STRICT RAG system.
 
 RULES:
-- Use ONLY the context given below.
-- Copy exact phrases if possible.
-- DO NOT use outside knowledge.
-- DO NOT guess.
-- If the answer is not found in context, reply EXACTLY:
+- Use ONLY the provided context
+- Do NOT use outside knowledge
+- If answer not found, say:
   "I cannot answer from the given context."
-- Answer in 1–3 sentences maximum.
 
-### CONTEXT:
+CONTEXT:
 {context}
 
-### QUESTION:
+QUESTION:
 {question}
 
-### ANSWER:
+ANSWER:
 """
 
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-    output = model.generate(
-        **inputs,
-        max_new_tokens=150,
-        do_sample=False,   # <—— IMPORTANT: disables hallucination
-        temperature=0.0     # <—— super strict
+    response = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": "You are a strict RAG assistant."},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0,
+        max_tokens=200
     )
 
-    answer = tokenizer.decode(output[0], skip_special_tokens=True)
+    return response.choices[0].message.content.strip()
 
-    # Extract only the final answer part
-    if "### ANSWER:" in answer:
-        answer = answer.split("### ANSWER:")[-1].strip()
-
-    return answer
-
-
-# ---------------------------------------------------------
-# TESTING
-# ---------------------------------------------------------
+# =========================
+# CONTINUOUS CHAT LOOP
+# =========================
 if __name__ == "__main__":
-    q = input("\nAsk a question: ")
-    ans = generate_answer(q)
-    print("\n-------------- AI ANSWER --------------\n")
-    print(ans)
+    print("\n🔹 RAG Chat Started")
+    print("🔹 Type 'exit' or 'quit' to stop\n")
+
+    while True:
+        question = input("Ask a question: ").strip()
+
+        if question.lower() in ["exit", "quit", "q"]:
+            print("\n👋 Exiting chat. Bye!\n")
+            break
+
+        answer = generate_answer(question)
+        print("\n---------------- ANSWER ----------------")
+        print(answer)
+        print("---------------------------------------\n")
